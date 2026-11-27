@@ -2,6 +2,7 @@ package com.powerampremote.wear.presentation
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
@@ -60,7 +61,12 @@ internal fun LibraryScreen(state: CommunicationState, onAction: (LibraryIntent) 
     val available = state.connection == Connection.AVAILABLE && state.libraryAvailable && !state.busy
     val failed = library.failed || library.stage in setOf(LibraryProtocol.Stage.DENIED,
         LibraryProtocol.Stage.UNAVAILABLE, LibraryProtocol.Stage.NOT_FOUND, LibraryProtocol.Stage.EXPIRED, LibraryProtocol.Stage.ERROR)
-    LaunchedEffect(album?.id, page?.request?.id, failed) { list.scrollToItem(0); focus.requestFocus() }
+    val currentTrackId = state.playerSnapshot.trackId.takeIf { it > 0 } ?: state.nowPlaying.trackId
+    LaunchedEffect(album?.id, page?.request?.id, failed) {
+        val currentIndex = if (album == null || failed) -1 else page?.items?.indexOfFirst { it.id == currentTrackId } ?: -1
+        list.scrollToItem(if (currentIndex >= 0) currentIndex + 3 else 0)
+        focus.requestFocus()
+    }
     LaunchedEffect(album?.id, page?.request?.id) {
         if (album != null) onVisibleAlbumArt(listOf(album.id))
         else snapshotFlow { list.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long } }
@@ -106,7 +112,7 @@ internal fun LibraryScreen(state: CommunicationState, onAction: (LibraryIntent) 
             if (album == null) {
                 AlbumTile(entry, state.albumArt[entry.id], available) { onAction(LibraryIntent.OpenAlbum(entry)) }
             } else {
-                TrackRow(entry, album.subtitle, state.albumArt[album.id], available) {
+                TrackRow(entry, album.subtitle, state.albumArt[album.id], available, entry.id == currentTrackId) {
                     onAction(LibraryIntent.PlayTrack(entry.id))
                 }
             }
@@ -142,13 +148,16 @@ private fun LibraryAction(label: String, symbol: String, enabled: Boolean = true
 
 @Composable
 private fun TrackRow(entry: LibraryProtocol.Item, albumArtist: String, artwork: android.graphics.Bitmap?,
-                     enabled: Boolean, onClick: () -> Unit) {
+                     enabled: Boolean, current: Boolean, onClick: () -> Unit) {
     val title = entry.title.ifBlank { stringResource(R.string.library_unknown_track) }
     val artist = entry.subtitle.ifBlank { albumArtist.ifBlank { stringResource(R.string.library_unknown_artist) } }
+    val nowPlaying = stringResource(R.string.library_now_playing)
     Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(12.dp))
+        .then(if (current) Modifier.background(LibrarySurface)
+            .border(1.dp, LibraryAccent, RoundedCornerShape(12.dp)) else Modifier)
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .clearAndSetSemantics {
-            contentDescription = "$title, $artist"
+            contentDescription = if (current) "$nowPlaying: $title, $artist" else "$title, $artist"
             role = Role.Button
             if (enabled) onClick { onClick(); true } else disabled()
         }
@@ -163,7 +172,9 @@ private fun TrackRow(entry: LibraryProtocol.Item, albumArtist: String, artwork: 
                 style = MaterialTheme.typography.titleMedium)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = if (enabled) Color.White else LibraryDisabled,
+            if (current) Text("▶ $nowPlaying", color = LibraryAccent,
+                style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(title, color = if (current) LibraryAccent else if (enabled) Color.White else LibraryDisabled,
                 style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(artist, color = if (enabled) LibrarySecondary else LibraryDisabled,
