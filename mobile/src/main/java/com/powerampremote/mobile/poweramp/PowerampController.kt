@@ -26,6 +26,7 @@ class PowerampController(private val context: Context) {
         } catch (_: PackageManager.NameNotFoundException) {
             return result(Stage.UNSUPPORTED)
         }
+        PowerampRepository.resync(context)
         val before = PowerampRepository.read(context)
         val issuedAt = System.currentTimeMillis()
         return try {

@@ -2,6 +2,8 @@ package com.powerampremote.mobile.poweramp
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.os.SystemClock
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
@@ -53,16 +55,29 @@ object PowerampRepository {
         mutableNowPlaying.value
     }
 
-    /** Chamado apenas para os dois eventos explícitos documentados pelo Poweramp. */
+    /** Lê os sticky intents do Poweramp; eventos mais antigos que o estado salvo são ignorados por receive. */
+    fun resync(context: Context): Boolean {
+        var changed = false
+        for (action in listOf(PowerampContract.TRACK_STICKY, PowerampContract.STATUS_STICKY)) {
+            val intent = try {
+                ContextCompat.registerReceiver(context, null, IntentFilter(action), ContextCompat.RECEIVER_EXPORTED)
+            } catch (_: RuntimeException) { null } ?: continue
+            if (try { receive(context, intent) } catch (_: RuntimeException) { false }) changed = true
+        }
+        return changed
+    }
+
+    /** Eventos explícitos e suas versões sticky documentadas pelo Poweramp. */
     fun receive(context: Context, intent: Intent): Boolean = synchronized(monitor) {
-        if (intent.action !in setOf(PowerampContract.STATUS, PowerampContract.TRACK)) return false
+        if (intent.action !in setOf(PowerampContract.STATUS, PowerampContract.TRACK,
+                PowerampContract.STATUS_STICKY, PowerampContract.TRACK_STICKY)) return false
         val at = intent.getLongExtra("ts", 0)
         if (at <= 0 || at > System.currentTimeMillis() + 1_000) return false
         val before = read(context)
         val metadataBefore = mutableNowPlaying.value
         val metadataAfter = NowPlayingProtocol.merge(metadataBefore, PowerampMetadataParser.parse(intent, at))
         val after = when (intent.action) {
-            PowerampContract.STATUS -> {
+            PowerampContract.STATUS, PowerampContract.STATUS_STICKY -> {
                 if (at < before.reportedAt) return false
                 val state = when (intent.getIntExtra("state", -1)) {
                     0 -> State.STOPPED

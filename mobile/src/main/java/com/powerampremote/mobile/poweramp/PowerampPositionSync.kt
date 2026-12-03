@@ -19,6 +19,7 @@ class PowerampPositionSync(private val context: Context) {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(PowerampContract.PACKAGE, 0)
         } catch (_: PackageManager.NameNotFoundException) { return SyncStage.NOT_INSTALLED }
+        PowerampRepository.resync(context)
         val baseline = PowerampRepository.readNowPlaying(context)
         if (baseline.metadataAt == 0L || baseline.trackId == -1L) return SyncStage.NO_POSITION
         val latch = CountDownLatch(1)
