@@ -29,7 +29,7 @@ Ative as opções do desenvolvedor no celular, tocando sete vezes no Número da 
 
 Copie o serial do celular, sem escolher emulator-5554 ou emulator-5556:
 
-Read-Host mostra uma pergunta e aguarda a resposta na linha seguinte. Primeiro execute a atribuição abaixo; depois digite somente o serial quando solicitado e pressione Enter. Uma alternativa é atribuir diretamente, por exemplo: $phoneSerial = 'SERIAL_DO_SEU_CELULAR', substituindo o texto pelo serial real. As variáveis valem somente no terminal atual; em um terminal novo, defina $adbPath novamente.
+Execute o bloco inteiro no mesmo terminal PowerShell, a partir da pasta do projeto. Read-Host mostra uma pergunta e aguarda: digite somente o serial (primeira coluna da linha do S23+) e pressione Enter. Uma alternativa é atribuir diretamente, por exemplo: $phoneSerial = 'SERIAL_DO_SEU_CELULAR'.
 
 ```powershell
 $adbPath = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
@@ -38,7 +38,12 @@ $phoneSerial = Read-Host 'Cole o serial do S23+ mostrado pelo adb devices -l'
 & $adbPath -s $phoneSerial install -r .\mobile\build\outputs\apk\debug\mobile-debug.apk
 ```
 
-Espere a mensagem Success. Alternativamente, no Android Studio, selecione o módulo mobile, escolha o S23+ na lista de dispositivos e use Run.
+Espere a mensagem Success.
+
+Erros comuns no PowerShell:
+
+- Token '-s' inesperado: faltou o & no início. Um caminho guardado em variável só é executado com & $adbPath ....
+- A expressão depois de '&' ... produziu um objeto inválido: $adbPath não foi definido neste terminal. As variáveis valem somente na janela atual; em um terminal novo, execute o bloco inteiro de novo. Alternativamente, no Android Studio, selecione o módulo mobile, escolha o S23+ na lista de dispositivos e use Run.
 
 ## Conectar o Watch 7 por Wi-Fi
 
@@ -57,6 +62,7 @@ $watchPairAddress = Read-Host 'IP:porta da tela Parear novo dispositivo do Watch
 Na pergunta de Read-Host, informe somente o IP:porta, nunca o código de seis dígitos. Depois execute adb pair. Somente quando aparecer Enter pairing code, digite o código exibido no relógio. Volte à tela principal de Depuração sem fio e copie o IP:porta de conexão. A porta de conexão costuma ser diferente da porta de pareamento, conforme o [guia oficial do Wear OS](https://developer.android.com/training/wearables/get-started/debug-wifi).
 
 ```powershell
+$adbPath = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 $watchSerial = Read-Host 'IP:porta de conexão da tela principal de Depuração sem fio'
 & $adbPath connect $watchSerial
 & $adbPath devices -l
