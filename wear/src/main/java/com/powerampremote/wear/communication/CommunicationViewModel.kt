@@ -17,10 +17,12 @@ import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.DataMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -97,8 +99,12 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     private var nodes: Set<Node> = emptySet()
     private var testJob: Job? = null
     private var pending: PendingTest? = null
-    private var playerJob: Job? = null
-    private var pendingPlayer: PendingPlayer? = null
+    private val playerJobs = mutableSetOf<Job>()
+    private val playerInFlight = LinkedHashMap<String, PlayerProtocol.Command>()
+    private val pendingPlayers = LinkedHashMap<String, PendingPlayer>()
+    private var latestPlayerId: String? = null
+    private val playerSendMutex = Mutex()
+    private var lastPlayerResult: Pair<PlayerProtocol.Command, Long>? = null
     private var selectedPhoneId: String? = null
     private var syncJob: Job? = null
     private var pendingSync: PendingSync? = null
@@ -108,6 +114,7 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     private var artKey: String? = null
     private var controlsJob: Job? = null
     private var pendingControls: PendingControls? = null
+    private var pendingAutoControls: PendingControls? = null
     private var equalizerJob: Job? = null
     private var pendingEqualizer: PendingEqualizer? = null
     private var libraryJob: Job? = null
@@ -116,10 +123,12 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
                                        val result: CompletableDeferred<LibraryArtProtocol.Result>)
     private var pendingAlbumArt: PendingAlbumArt? = null
     private var albumArtJob: Job? = null
+    private var albumArtRetryJob: Job? = null
     private var visibleAlbumIds: List<Long> = emptyList()
     private val albumArtCache = LinkedHashMap<Long, Bitmap>()
-    private val missingAlbumArt = LinkedHashMap<Long, Long>()
+    private val albumArtRetry = AlbumArtRetry()
     private var albumArtNode: String? = null
+    private var queuedRead: Job? = null
 
     private var playerVisible = false
     private var presetJob: Job? = null
@@ -203,6 +212,7 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private suspend fun queryPhone(): Node? = refreshMutex.withLock {
+        val previous = mutableState.value.connection
         mutableState.update { it.copy(connection = Connection.CHECKING) }
         try {
             val discovery = withTimeout(5_000) {
@@ -222,9 +232,9 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
                 artJob?.cancel()
                 artKey = null
                 estimate = null
-                albumArtJob?.cancel()
+                stopAlbumArt()
                 pendingAlbumArt = null
-                albumArtCache.clear(); missingAlbumArt.clear(); visibleAlbumIds = emptyList()
+                albumArtCache.clear(); albumArtRetry.clear(); visibleAlbumIds = emptyList()
                 albumArtNode = phone?.id
                 mutableState.update { it.copy(albumArt = emptyMap()) }
                 mutableState.update { it.copy(controls = ControlsProtocol.Snapshot(), estimatedPositionMs = null,
@@ -252,6 +262,8 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
             mutableState.update { it.copy(connection = Connection.ERROR, playerAvailable = false) }
             null
         } catch (cancelled: CancellationException) {
+            // Cancelar a consulta não deve deixar os botões desabilitados.
+            mutableState.update { it.copy(connection = previous) }
             throw cancelled
         } catch (_: Exception) {
             nodes = emptySet()
@@ -345,8 +357,9 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
             val result = ControlsProtocol.decodeResult(event.data) ?: return
             val source = event.sourceNodeId
             viewModelScope.launch {
-                val pending = pendingControls ?: return@launch
-                if (PhoneSession.acceptsReply(selectedPhoneId, pending.nodeId, source) && pending.request == result.request)
+                val pending = listOfNotNull(pendingControls, pendingAutoControls).firstOrNull { it.request == result.request }
+                    ?: return@launch
+                if (PhoneSession.acceptsReply(selectedPhoneId, pending.nodeId, source))
                     pending.result.complete(result)
             }
             return
@@ -375,10 +388,10 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
             val result = PlayerProtocol.decodeResult(event.data) ?: return
             val source = event.sourceNodeId
             viewModelScope.launch {
-                val request = pendingPlayer ?: return@launch
+                val request = pendingPlayers[result.request.id] ?: return@launch
                 if (result.request != request.request || !PhoneSession.acceptsReply(selectedPhoneId, request.nodeId, source)) return@launch
                 acceptSnapshot(result.snapshot)
-                mutableState.update { it.copy(playerStage = result.stage) }
+                if (result.request.id == latestPlayerId) mutableState.update { it.copy(playerStage = result.stage) }
                 if (result.stage !in setOf(PlayerProtocol.Stage.RECEIVED, PlayerProtocol.Stage.REQUESTED)) {
                     request.result.complete(result)
                 }
@@ -402,10 +415,29 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /** Ao sair da tela, não deixa um teste antigo continuar em segundo plano. */
-    fun cancelTest() { testJob?.cancel(); playerJob?.cancel(); syncJob?.cancel(); seekJob?.cancel(); artJob?.cancel(); controlsJob?.cancel(); equalizerJob?.cancel(); libraryJob?.cancel(); albumArtJob?.cancel(); presetJob?.cancel(); artKey = null }
+    fun cancelTest() {
+        testJob?.cancel(); syncJob?.cancel(); seekJob?.cancel(); artJob?.cancel(); controlsJob?.cancel(); equalizerJob?.cancel(); libraryJob?.cancel()
+        // Cópia: cancelar pode executar o callback de remoção de forma síncrona.
+        playerJobs.toList().forEach { it.cancel() }
+        stopAlbumArt(); presetJob?.cancel(); queuedRead?.cancel(); artKey = null
+    }
 
     /** A composição informa qual tela está visível, inclusive após recriação da Activity. */
-    fun setPlayerVisible(visible: Boolean) { playerVisible = visible }
+    fun setPlayerVisible(visible: Boolean) {
+        playerVisible = visible
+        if (visible) queuedRead?.cancel()
+    }
+
+    private fun stopAlbumArt() { albumArtJob?.cancel(); albumArtRetryJob?.cancel() }
+
+    /** Espera o celular ficar livre e então envia a leitura; uma nova leitura substitui a anterior. */
+    private fun queueRead(send: () -> Unit) {
+        queuedRead?.cancel()
+        queuedRead = viewModelScope.launch {
+            state.first { !it.busy && it.connection != Connection.CHECKING }
+            send()
+        }
+    }
 
     fun presetAction(intent: PresetIntent) {
         if (intent == PresetIntent.Close) { presetJob?.cancel(); return }
@@ -471,39 +503,32 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    private fun rememberMissingAlbumArt(albumId: Long) {
-        missingAlbumArt[albumId] = SystemClock.elapsedRealtime()
-        while (missingAlbumArt.size > 48) missingAlbumArt.remove(missingAlbumArt.keys.first())
-    }
-
     /** Recebe os álbuns visíveis ou o álbum aberto; uma miniatura trafega por vez. */
     fun visibleAlbumArt(ids: List<Long>) {
+        albumArtRetryJob?.cancel()
         visibleAlbumIds = ids.filter { it > 0 }.distinct()
         if (visibleAlbumIds.isEmpty() || albumArtJob?.isActive == true) return
         albumArtJob = viewModelScope.launch {
             while (true) {
-                val now = SystemClock.elapsedRealtime()
                 val albumId = visibleAlbumIds.firstOrNull { id ->
-                    !albumArtCache.containsKey(id) &&
-                        (missingAlbumArt[id]?.let { now - it >= 10 * 60_000 } != false)
+                    !albumArtCache.containsKey(id) && albumArtRetry.canTry(id, SystemClock.elapsedRealtime())
                 } ?: break
                 val nodeId = selectedPhoneId ?: break
                 val openedAlbum = mutableState.value.library.album
                 if (albumArtNode != nodeId || (openedAlbum != null && openedAlbum.id != albumId)) break
-                val missingAt = missingAlbumArt[albumId]
-                if (missingAt != null && SystemClock.elapsedRealtime() - missingAt < 10 * 60_000) continue
                 if (albumId !in visibleAlbumIds) continue
                 val request = LibraryArtProtocol.Request(UUID.randomUUID().toString(), albumId)
                 val waiting = PendingAlbumArt(request, nodeId, CompletableDeferred())
                 pendingAlbumArt = waiting
                 try {
-                    val result = withTimeout(4_000) {
+                    val result = withTimeout(8_000) {
                         messages.sendMessage(nodeId, LibraryArtProtocol.REQUEST_PATH,
                             LibraryArtProtocol.encode(request)).await()
                         waiting.result.await()
                     }
                     if (nodeId != selectedPhoneId || albumId !in visibleAlbumIds) continue
-                    val bitmap = if (result.status == LibraryArtProtocol.Status.AVAILABLE)
+                    val available = result.status == LibraryArtProtocol.Status.AVAILABLE
+                    val bitmap = if (available)
                         withContext(Dispatchers.Default) {
                             val bytes = result.jpeg
                             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -511,25 +536,40 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
                             if (bounds.outWidth !in 1..160 || bounds.outHeight !in 1..160) null
                             else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         } else null
-                    if (bitmap != null) {
-                        albumArtCache[albumId] = bitmap
-                        while (albumArtCache.size > 24) albumArtCache.remove(albumArtCache.keys.first())
-                        mutableState.update { it.copy(albumArt = albumArtCache.toMap()) }
-                    } else rememberMissingAlbumArt(albumId)
+                    when {
+                        bitmap != null -> {
+                            albumArtRetry.succeeded(albumId)
+                            albumArtCache[albumId] = bitmap
+                            while (albumArtCache.size > 24) albumArtCache.remove(albumArtCache.keys.first())
+                            mutableState.update { it.copy(albumArt = albumArtCache.toMap()) }
+                        }
+                        // Telefone confirmou que não há capa; falha de decodificação é transitória.
+                        available -> albumArtRetry.failed(albumId, SystemClock.elapsedRealtime())
+                        else -> albumArtRetry.missing(albumId, SystemClock.elapsedRealtime())
+                    }
                 } catch (cancelled: CancellationException) {
                     if (cancelled !is TimeoutCancellationException) throw cancelled
-                    rememberMissingAlbumArt(albumId)
+                    albumArtRetry.failed(albumId, SystemClock.elapsedRealtime())
                 } catch (_: Exception) {
-                    rememberMissingAlbumArt(albumId)
+                    albumArtRetry.failed(albumId, SystemClock.elapsedRealtime())
                 } finally {
                     if (pendingAlbumArt === waiting) pendingAlbumArt = null
+                }
+            }
+            // Falhas transitórias voltam antes do fim das capas ausentes.
+            val wait = albumArtRetry.nextRetryDelay(visibleAlbumIds.filter { !albumArtCache.containsKey(it) },
+                SystemClock.elapsedRealtime())
+            if (wait != null) {
+                albumArtRetryJob = viewModelScope.launch {
+                    delay(wait)
+                    visibleAlbumArt(visibleAlbumIds)
                 }
             }
         }
     }
 
     fun libraryAction(intent: LibraryIntent) {
-        if (intent == LibraryIntent.Close) { libraryJob?.cancel(); albumArtJob?.cancel(); visibleAlbumIds = emptyList(); return }
+        if (intent == LibraryIntent.Close) { libraryJob?.cancel(); stopAlbumArt(); visibleAlbumIds = emptyList(); return }
         if (intent == LibraryIntent.Albums) {
             libraryJob?.cancel()
             mutableState.update { it.copy(library = it.library.copy(album = null, tracks = null, stage = null,
@@ -539,7 +579,7 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         if (mutableState.value.busy) return
         if (intent == LibraryIntent.CurrentAlbum) { openCurrentAlbum(); return }
         if (intent == LibraryIntent.Open || intent == LibraryIntent.Refresh) {
-            albumArtJob?.cancel(); pendingAlbumArt = null; albumArtCache.clear(); missingAlbumArt.clear()
+            stopAlbumArt(); pendingAlbumArt = null; albumArtCache.clear(); albumArtRetry.clear()
             mutableState.update { it.copy(albumArt = emptyMap()) }
         }
         if (intent == LibraryIntent.Open) {
@@ -549,7 +589,7 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         if (intent is LibraryIntent.OpenAlbum) {
             // Accepte apenas um ID que o Companion acabou de listar.
             if (mutableState.value.library.albums?.items?.none { it == intent.album } != false) return
-            albumArtJob?.cancel(); pendingAlbumArt = null; visibleAlbumIds = emptyList()
+            stopAlbumArt(); pendingAlbumArt = null; visibleAlbumIds = emptyList()
             trackCursor = ""; trackHistory = emptyList()
             mutableState.update { it.copy(library = it.library.copy(album = intent.album, tracks = null,
                 stage = null, failed = false, canGoPrevious = false)) }
@@ -619,7 +659,7 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private fun openCurrentAlbum() {
-        albumArtJob?.cancel(); pendingAlbumArt = null; albumArtCache.clear(); missingAlbumArt.clear(); visibleAlbumIds = emptyList()
+        stopAlbumArt(); pendingAlbumArt = null; albumArtCache.clear(); albumArtRetry.clear(); visibleAlbumIds = emptyList()
         albumCursor = ""; trackCursor = ""; albumHistory = emptyList(); trackHistory = emptyList()
         mutableState.update { it.copy(albumArt = emptyMap(), library = LibraryState(), busy = true) }
         val request = LibraryProtocol.Request(UUID.randomUUID().toString(), LibraryProtocol.Action.CURRENT_ALBUM)
@@ -655,7 +695,10 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun sendEqualizerAction(action: EqualizerProtocol.Action) {
-        if (mutableState.value.busy) return
+        if (mutableState.value.busy) {
+            if (action == EqualizerProtocol.Action.READ) queueRead { sendEqualizerAction(EqualizerProtocol.Action.READ) }
+            return
+        }
         val owner = selectedPhoneId
         mutableState.update { it.copy(busy = true, equalizerStage = null, equalizerFailed = false) }
         equalizerJob = viewModelScope.launch {
@@ -688,7 +731,12 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun sendAdditionalControl(action: ControlsProtocol.Action) {
-        if (mutableState.value.busy) return
+        val current = mutableState.value
+        if (action == ControlsProtocol.Action.QUERY && (current.busy || current.connection == Connection.CHECKING)) {
+            queueRead { sendAdditionalControl(ControlsProtocol.Action.QUERY) }
+            return
+        }
+        if (current.busy) return
         autoFailures = 0
         mutableState.update { it.copy(autoUpdatesFailed = false) }
         controlsJob = viewModelScope.launch { requestControls(action, automatic = false) }
@@ -700,15 +748,16 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         val node = selectedPhoneId ?: return false
         val session = foregroundSession
         if (!initial.controlsAvailable || initial.connection != Connection.AVAILABLE) return false
-        mutableState.update { it.copy(busy = true,
-            controlsStage = if (automatic || action == ControlsProtocol.Action.QUERY) it.controlsStage else null,
-            controlsAction = if (automatic || action == ControlsProtocol.Action.QUERY) it.controlsAction else action,
-            controlsFailed = if (automatic) it.controlsFailed else false) }
+        // Consulta automática não ocupa os botões nem altera o estado antes da resposta.
+        if (!automatic) mutableState.update { it.copy(busy = true,
+            controlsStage = if (action == ControlsProtocol.Action.QUERY) it.controlsStage else null,
+            controlsAction = if (action == ControlsProtocol.Action.QUERY) it.controlsAction else action,
+            controlsFailed = false) }
         return try {
             withTimeout(12_000) {
                 val request = ControlsProtocol.Request(UUID.randomUUID().toString(), action)
                 val pending = PendingControls(request, node, CompletableDeferred())
-                pendingControls = pending
+                if (automatic) pendingAutoControls = pending else pendingControls = pending
                 messages.sendMessage(node, ControlsProtocol.PATH, ControlsProtocol.encode(request)).await()
                 val result = pending.result.await()
                 check(node == selectedPhoneId)
@@ -744,11 +793,15 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         } catch (cancelled: CancellationException) {
             if (!automatic) mutableState.update { it.copy(controlsFailed = true) }
             if (cancelled !is TimeoutCancellationException) throw cancelled
-            false
+            // O celular atende mensagens em série; espera de comando de reprodução não é falha de conexão.
+            if (automatic && (mutableState.value.busy || playerInFlight.isNotEmpty())) null else false
         } catch (_: Exception) {
             if (!automatic) mutableState.update { it.copy(controlsFailed = true) }
-            false
-        } finally { pendingControls = null; mutableState.update { it.copy(busy = false) } }
+            if (automatic && (mutableState.value.busy || playerInFlight.isNotEmpty())) null else false
+        } finally {
+            if (automatic) pendingAutoControls = null
+            else { pendingControls = null; mutableState.update { it.copy(busy = false) } }
+        }
     }
 
     /** Executado por repeatOnLifecycle(RESUMED); não mantém a tela ligada. */
@@ -756,6 +809,8 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         val power = getApplication<Application>().getSystemService(PowerManager::class.java)
         foregroundSession = ++sessionSequence
         autoFailures = 0
+        // Capas interrompidas por onStop continuam quando a tela volta.
+        visibleAlbumArt(visibleAlbumIds)
         var nextQuery = SystemClock.elapsedRealtime() + 1500
         var queryJob: Job? = null
         var previouslyPlaying = false
@@ -885,46 +940,65 @@ class CommunicationViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    /** Comandos não bloqueiam os botões; cada um tem id próprio e só o mais recente atualiza o aviso. */
     fun sendPlayerCommand(command: PlayerProtocol.Command) {
         if (mutableState.value.busy) return
+        if (!PlayerCommandGate.accepts(playerInFlight.values.toList(), command)) return
         val owner = selectedPhoneId
-        mutableState.update { it.copy(busy = true, playerStage = null,
-            playerNotice = PlayerNotice.SENDING, playerCommand = command) }
-        playerJob = viewModelScope.launch {
+        val request = PlayerProtocol.Request(UUID.randomUUID().toString(), command)
+        playerInFlight[request.id] = command
+        latestPlayerId = request.id
+        mutableState.update { it.copy(playerStage = null, playerNotice = PlayerNotice.SENDING, playerCommand = command) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                withTimeout(25_000) {
+                withTimeout(30_000) {
                     check(ensureListeners())
-                    val phone = queryPhone()
-                    if (phone == null) {
-                        mutableState.update { it.copy(playerNotice = PlayerNotice.NO_PHONE) }
+                    // Com o celular já conhecido, evita a consulta que desabilitaria os botões.
+                    val known = selectedPhoneId.takeIf { mutableState.value.connection == Connection.AVAILABLE }
+                    val phoneId = known ?: queryPhone()?.id
+                    if (phoneId == null) {
+                        setPlayerNotice(request.id, PlayerNotice.NO_PHONE)
                         return@withTimeout
                     }
                     if (!mutableState.value.playerAvailable) {
-                        mutableState.update { it.copy(playerNotice = PlayerNotice.INCOMPATIBLE) }
+                        setPlayerNotice(request.id, PlayerNotice.INCOMPATIBLE)
                         return@withTimeout
                     }
-                    check(PhoneSession.canSend(owner, phone.id, requiresOrigin = true))
-                    val request = PlayerProtocol.Request(UUID.randomUUID().toString(), command)
-                    val waiting = PendingPlayer(request, phone.id, CompletableDeferred())
-                    pendingPlayer = waiting
-                    messages.sendMessage(phone.id, PlayerProtocol.COMMAND_PATH, PlayerProtocol.encodeRequest(request)).await()
-                    mutableState.update { it.copy(playerNotice = PlayerNotice.WAITING) }
-                    waiting.result.await()
+                    check(PhoneSession.canSend(owner, phoneId, requiresOrigin = true))
+                    val waiting = PendingPlayer(request, phoneId, CompletableDeferred())
+                    playerSendMutex.withLock {
+                        lastPlayerResult?.let { (previous, at) ->
+                            delay(PlayerCommandGate.settleDelay(previous, SystemClock.elapsedRealtime() - at))
+                        }
+                        pendingPlayers[request.id] = waiting
+                        messages.sendMessage(phoneId, PlayerProtocol.COMMAND_PATH, PlayerProtocol.encodeRequest(request)).await()
+                        setPlayerNotice(request.id, PlayerNotice.WAITING)
+                        waiting.result.await()
+                        lastPlayerResult = command to SystemClock.elapsedRealtime()
+                    }
                 }
             } catch (_: TimeoutCancellationException) {
-                mutableState.update { it.copy(playerStage = null, playerNotice = PlayerNotice.TIMEOUT) }
+                setPlayerNotice(request.id, PlayerNotice.TIMEOUT, clearStage = true)
                 refreshConnection()
             } catch (cancelled: CancellationException) {
-                mutableState.update { it.copy(playerStage = null, playerNotice = PlayerNotice.CANCELLED) }
+                setPlayerNotice(request.id, PlayerNotice.CANCELLED, clearStage = true)
                 throw cancelled
             } catch (_: Exception) {
-                mutableState.update { it.copy(playerStage = null, playerNotice = PlayerNotice.FAILED) }
+                setPlayerNotice(request.id, PlayerNotice.FAILED, clearStage = true)
                 refreshConnection()
             } finally {
-                pendingPlayer = null
-                mutableState.update { it.copy(busy = false) }
+                pendingPlayers.remove(request.id)
+                playerInFlight.remove(request.id)
             }
         }
+        playerJobs += job
+        job.invokeOnCompletion { playerJobs.remove(job) }
+        job.start()
+    }
+
+    private fun setPlayerNotice(requestId: String, notice: PlayerNotice, clearStage: Boolean = false) {
+        if (requestId != latestPlayerId) return
+        mutableState.update { it.copy(playerStage = if (clearStage) null else it.playerStage, playerNotice = notice) }
     }
 
     private fun acceptSnapshot(snapshot: PlayerProtocol.Snapshot) {
